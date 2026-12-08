@@ -60,6 +60,7 @@ jobs:
           EPG_URL: ${{ secrets.EPG_URL }}
           OMNI_MASTER_KEY: ${{ secrets.OMNI_MASTER_KEY }}
           OMNI_MASTER_IV: ${{ secrets.OMNI_MASTER_IV }}
+          DYNAMIC_SERVERS_JSON: ${{ secrets.DYNAMIC_SERVERS_JSON }}
         run: |
           python omnitv_main.py
 
@@ -68,4 +69,4 @@ jobs:
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy cloudflare_dist --project-name=omnitv-live
+          command: pages deploy cloudflare_dist --project-name=omnitv-new-era-allinone
