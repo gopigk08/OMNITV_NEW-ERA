@@ -89,9 +89,9 @@ if os.path.exists(DIST_DIR):
 os.makedirs(DIST_DIR, exist_ok=True)
 
 # ---------------------------------------------------------
-# 5. PLAYLIST CONFIGURATION (CANONICAL OMNITV SERVERS S1 - S8)
+# 5. PLAYLIST CONFIGURATION (CANONICAL OMNITV SERVERS S1 - S8 + DYNAMIC)
 # ---------------------------------------------------------
-PLAYLISTS_TO_PROCESS = [
+BASE_PLAYLISTS = [
     {
         "id": "main",
         "name": "S1-JIO TV",
@@ -136,6 +136,69 @@ PLAYLISTS_TO_PROCESS = [
     }
 ]
 
+dynamic_cfg_raw = os.environ.get("DYNAMIC_SERVERS_JSON", "").strip()
+dynamic_cfg = {}
+if dynamic_cfg_raw:
+    try:
+        dynamic_cfg = json.loads(dynamic_cfg_raw)
+    except Exception as e:
+        print(f"⚠️ Warning: Could not parse DYNAMIC_SERVERS_JSON: {e}")
+        dynamic_cfg = {}
+
+disabled_ids = set(dynamic_cfg.get("disabled_ids", []) or [])
+overrides = dynamic_cfg.get("overrides", {}) or {}
+extra_servers = dynamic_cfg.get("extra_servers", []) or []
+
+PLAYLISTS_TO_PROCESS = []
+seen_pl_ids = set()
+for pl in BASE_PLAYLISTS:
+    pid = pl["id"]
+    if pid in disabled_ids:
+        print(f"⏸️ Skipping disabled server: {pl['name']} ({pid})")
+        continue
+    merged = dict(pl)
+    if pid in overrides and isinstance(overrides[pid], dict):
+        if overrides[pid].get("name"):
+            merged["name"] = overrides[pid]["name"]
+        if overrides[pid].get("url"):
+            merged["remote_url"] = overrides[pid]["url"]
+        if overrides[pid].get("local_file"):
+            merged["local_file"] = overrides[pid]["local_file"]
+    PLAYLISTS_TO_PROCESS.append(merged)
+    seen_pl_ids.add(pid)
+
+for ext in extra_servers:
+    if not isinstance(ext, dict):
+        continue
+    pid = str(ext.get("id", "")).strip()
+    pname = str(ext.get("name", "")).strip()
+    if not pid or not pname or pid in disabled_ids or pid in seen_pl_ids:
+        continue
+    if ext.get("enabled") is False:
+        continue
+    PLAYLISTS_TO_PROCESS.append({
+        "id": pid,
+        "name": pname,
+        "local_file": str(ext.get("local_file", "")).strip(),
+        "remote_url": str(ext.get("url") or ext.get("remote_url") or "").strip(),
+        "headers": ext.get("headers") if isinstance(ext.get("headers"), dict) else {}
+    })
+    seen_pl_ids.add(pid)
+
+def fetch_remote_playlist_safe(url, extra_headers=None):
+    """Fetches a remote M3U/ENC playlist cleanly without exposing secret URL in logs."""
+    try:
+        hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+        if isinstance(extra_headers, dict):
+            hdrs.update({str(k): str(v) for k, v in extra_headers.items()})
+        req = urllib.request.Request(url, headers=hdrs)
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=25, context=ctx) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+    except Exception as e:
+        print(f"⚠️ Remote fetch failed (HTTP error: {type(e).__name__})")
+        return ""
+
 # ---------------------------------------------------------
 # 6. PROCESS & ENCRYPT PLAYLISTS (EXACTLY 1 ENCRYPTED FILE PER SERVER)
 # ---------------------------------------------------------
@@ -154,7 +217,8 @@ priority_counter = 1
 for pl in PLAYLISTS_TO_PROCESS:
     target_file = pl.get("local_file")
     fallback = pl.get("fallback_file")
-    
+    remote_url = pl.get("remote_url")
+
     file_to_read = None
     if target_file and os.path.exists(target_file):
         file_to_read = target_file
@@ -163,12 +227,20 @@ for pl in PLAYLISTS_TO_PROCESS:
 
     channel_count = 0
     status_str = ""
+    raw_content = ""
+    is_enc_payload = False
 
-    if file_to_read:
+    if remote_url:
+        raw_content = fetch_remote_playlist_safe(remote_url, pl.get("headers"))
+        if raw_content and "#EXTM3U" not in raw_content and "#EXTINF" not in raw_content:
+            is_enc_payload = True
+    elif file_to_read:
         with open(file_to_read, "r", encoding="utf-8", errors="replace") as f:
             raw_content = f.read()
+        is_enc_payload = file_to_read.endswith(".enc")
 
-        if file_to_read.endswith(".enc"):
+    if raw_content:
+        if is_enc_payload:
             raw_m3u = decrypt_with_master_key(raw_content)
         else:
             raw_m3u = raw_content
@@ -183,7 +255,8 @@ for pl in PLAYLISTS_TO_PROCESS:
         all_m3u = OUTPUT_HEADER + "\n".join(lines) + "\n"
         status_str = f"✅ OK ({channel_count:,} channels)" if channel_count > 0 else "❌ FAILED (0 channels - Empty)"
     else:
-        status_str = f"❌ FAILED (File '{target_file}' not found)"
+        src_desc = "[SECRET REMOTE URL]" if remote_url else f"File '{target_file}' not found"
+        status_str = f"❌ FAILED ({src_desc})"
         all_m3u = OUTPUT_HEADER
 
     if channel_count == 0:
@@ -206,7 +279,7 @@ for pl in PLAYLISTS_TO_PROCESS:
     report_summary.append({
         "num": priority_counter,
         "name": pl["name"],
-        "source": file_to_read or str(target_file),
+        "source": "[SECRET REMOTE URL]" if remote_url else (file_to_read or str(target_file)),
         "output": output_filename,
         "channels": channel_count,
         "status": status_str
