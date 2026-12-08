@@ -186,18 +186,34 @@ for ext in extra_servers:
     seen_pl_ids.add(pid)
 
 def fetch_remote_playlist_safe(url, extra_headers=None):
-    """Fetches a remote M3U/ENC playlist cleanly without exposing secret URL in logs."""
-    try:
-        hdrs = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-        if isinstance(extra_headers, dict):
-            hdrs.update({str(k): str(v) for k, v in extra_headers.items()})
-        req = urllib.request.Request(url, headers=hdrs)
-        ctx = ssl.create_default_context()
-        with urllib.request.urlopen(req, timeout=25, context=ctx) as resp:
-            return resp.read().decode("utf-8", errors="replace")
-    except Exception as e:
-        print(f"⚠️ Remote fetch failed (HTTP error: {type(e).__name__})")
-        return ""
+    """Fetches a remote M3U/ENC playlist safely, rotating player/browser UAs if HTML decoy is returned."""
+    ua_candidates = [
+        "TiviMate/4.7.0",
+        "OTT Navigator/1.6.7",
+        "Dalvik/2.1.0 (Linux; U; Android 11)",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    ]
+    ctx = ssl.create_default_context()
+    last_body = ""
+    for ua in ua_candidates:
+        try:
+            hdrs = {"User-Agent": ua, "Accept": "*/*"}
+            if isinstance(extra_headers, dict):
+                hdrs.update({str(k): str(v) for k, v in extra_headers.items()})
+            req = urllib.request.Request(url, headers=hdrs)
+            with urllib.request.urlopen(req, timeout=25, context=ctx) as resp:
+                body = resp.read().decode("utf-8", errors="replace")
+            stripped = body.lstrip().lower()
+            # Reject HTML decoy/redirect pages so player UA can retry cleanly
+            if stripped.startswith("<!doctype") or stripped.startswith("<html"):
+                last_body = body
+                continue
+            if "#EXTM3U" in body or "#EXTINF:" in body or len(body.strip()) > 32:
+                return body
+            last_body = body
+        except Exception as e:
+            print(f"⚠️ Remote fetch attempt ({ua.split('/')[0]}) failed: {type(e).__name__}")
+    return "" if last_body.lstrip().lower().startswith(("<html", "<!doctype")) else last_body
 
 # ---------------------------------------------------------
 # 6. PROCESS & ENCRYPT PLAYLISTS (EXACTLY 1 ENCRYPTED FILE PER SERVER)
