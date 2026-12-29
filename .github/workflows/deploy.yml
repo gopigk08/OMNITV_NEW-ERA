@@ -2,7 +2,7 @@ name: Advanced OmniTV Deployer
 
 on:
   schedule:
-    - cron: '*/30 * * * *' 
+    - cron: '*/30 * * * *'
   workflow_dispatch:
   push:
     branches:
@@ -15,7 +15,7 @@ permissions:
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
-    
+
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -37,6 +37,7 @@ jobs:
           OMNI_MASTER_KEY: ${{ secrets.OMNI_MASTER_KEY }}
           OMNI_MASTER_IV: ${{ secrets.OMNI_MASTER_IV }}
           JIO_TV_URL: ${{ secrets.JIO_TV_URL }}
+          TELUGU_S4_URL: ${{ secrets.TELUGU_S4_URL }}
           JIO_TV_PLUS_URL: ${{ secrets.JIO_TV_PLUS_URL }}
           DIGITAL_URL: ${{ secrets.DIGITAL_URL }}
           FANCODE_URL: ${{ secrets.FANCODE_URL }}
