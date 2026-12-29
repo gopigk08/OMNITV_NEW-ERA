@@ -4,6 +4,7 @@ import re
 import ssl
 import time
 import base64
+import unicodedata
 import urllib.request
 from datetime import datetime, timezone
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -13,6 +14,9 @@ from cryptography.hazmat.backends import default_backend
 # ─── CONFIG (DEDICATED S4 SECRET ONLY) ──────────────────────────────
 SOURCE_URL     = os.environ.get("TELUGU_S4_URL", "").strip()
 EPG_URL        = os.environ.get("EPG_URL", "").strip()
+
+TEMP_ENC_FILE  = "template.enc"
+TEMP_M3U_FILE  = "template.m3u"
 LOCAL_ENC_FILE = "Tel_Local.enc"
 LOCAL_M3U_FILE = "Tel_Local.m3u"
 OUTPUT_FILE    = "helloworld.m3u"
@@ -144,17 +148,60 @@ def parse_source_into_blocks(content):
 
     return blocks
 
+def normalize_text(text):
+    return unicodedata.normalize("NFKD", text).encode("ASCII", "ignore").decode("utf-8").lower().strip()
+
+def get_channel_name(extinf_line):
+    parts = extinf_line.split(",")
+    return parts[-1].strip() if len(parts) > 1 else ""
+
 def set_group_title_telugu(extinf_line):
     line = re.sub(r'group-title="[^"]*"', "", extinf_line).strip()
     line = re.sub(r"\s+", " ", line)
     line = re.sub(r"\s*,([^,]*)$", r' group-title="Telugu",\1', line)
     return line
 
+def parse_temp_order():
+    content = ""
+    if os.path.exists(TEMP_ENC_FILE):
+        print(f"Reading template from {TEMP_ENC_FILE}...")
+        with open(TEMP_ENC_FILE, "r", encoding="utf-8", errors="replace") as f:
+            content = decrypt_payload(f.read())
+    elif os.path.exists(TEMP_M3U_FILE):
+        print(f"Reading template from {TEMP_M3U_FILE}...")
+        with open(TEMP_M3U_FILE, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+    else:
+        print("Template file not found (checked template.enc and template.m3u).")
+        return []
+
+    names = []
+    seen = set()
+    for line in content.splitlines():
+        if re.match(r"#\s*EXTINF", line.strip(), re.IGNORECASE):
+            name = normalize_text(get_channel_name(line))
+            if name and name not in seen:
+                seen.add(name)
+                names.append(name)
+    return names
+
+def build_dict(blocks):
+    d = {}
+    for b in blocks:
+        extinf = next((l for l in b if l.upper().startswith("#EXTINF")), "")
+        name = normalize_text(get_channel_name(extinf))
+        if name and name not in d:
+            d[name] = b
+    return d
+
 def main():
     current_time = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     print(f"Run time: {current_time}")
-    print("Fetching S4 Source URL: [PROTECTED SECRET TELUGU_S4_URL]...")
 
+    temp_order = parse_temp_order()
+    print(f"Found {len(temp_order)} channels in template for ordering.")
+
+    print("Fetching S4 Source URL: [PROTECTED SECRET TELUGU_S4_URL]...")
     raw_content = fetch_url(SOURCE_URL, label="TELUGU_S4_URL")
     if raw_content and "#EXTM3U" not in raw_content and "#EXTINF" not in raw_content:
         decrypted = decrypt_payload(raw_content)
@@ -162,14 +209,26 @@ def main():
             raw_content = decrypted
 
     source_blocks = parse_source_into_blocks(raw_content) if raw_content else []
-    print(f"Extracted {len(source_blocks)} channels from TELUGU_S4_URL playlist.")
+    print(f"Parsed {len(source_blocks)} total channels from TELUGU_S4_URL.")
 
-    final_blocks = []
-    for block in source_blocks:
-        final_blocks.append([
-            set_group_title_telugu(line) if line.upper().startswith("#EXTINF") else line
-            for line in block
-        ])
+    source_dict = build_dict(source_blocks)
+    ordered_blocks = []
+
+    if temp_order:
+        for name in temp_order:
+            if name in source_dict:
+                ordered_blocks.append([
+                    set_group_title_telugu(line) if line.upper().startswith("#EXTINF") else line
+                    for line in source_dict[name]
+                ])
+        print(f"Matched {len(ordered_blocks)}/{len(temp_order)} channels in template order.")
+    else:
+        for block in source_blocks:
+            ordered_blocks.append([
+                set_group_title_telugu(line) if line.upper().startswith("#EXTINF") else line
+                for line in block
+            ])
+        print(f"No template order applied; keeping all {len(ordered_blocks)} channels.")
 
     local_content = ""
     try:
@@ -178,26 +237,28 @@ def main():
             with open(local_src, "r", encoding="utf-8", errors="replace") as f:
                 raw_local = f.read()
             local_content = decrypt_payload(raw_local) if local_src.endswith(".enc") else raw_local
-            print(f"Loaded local source from {local_src}.")
+            print(f"Successfully read local source from {local_src}.")
+        else:
+            print("No local file found (checked Tel_Local.enc and Tel_Local.m3u).")
     except Exception as e:
         print(f"Could not read local source: {e}")
 
     local_blocks = parse_source_into_blocks(local_content) if local_content else []
     print(f"Local source: {len(local_blocks)} blocks found")
 
-    if not final_blocks and not local_blocks:
-        print("Source failed! Writing keep-alive placeholder.")
-        final_text = f"{OUTPUT_HEADER}\n# Last Attempted: {current_time}\n# ERROR: TELUGU_S4_URL unavailable.\n"
+    if not ordered_blocks and not local_blocks:
+        print("All sources failed! Writing keep-alive placeholder.")
+        final_text = f"{OUTPUT_HEADER}\n# Last Attempted: {current_time}\n# ERROR: TELUGU_S4_URL unavailable. Will retry next run.\n"
     else:
         final_text = f"{OUTPUT_HEADER}\n# Last Auto-Updated: {current_time}\n\n"
-        for block in final_blocks:
+        for block in ordered_blocks:
             final_text += "\n".join(block) + "\n"
         for block in local_blocks:
             final_text += "\n".join(block) + "\n"
 
     with open(OUTPUT_FILE, "w", encoding="utf-8", newline="\n") as f:
         f.write(final_text)
-    print(f"Successfully generated {OUTPUT_FILE} ({len(final_blocks) + len(local_blocks)} total channels)")
+    print(f"Successfully generated {OUTPUT_FILE} ({len(ordered_blocks)} template + {len(local_blocks)} local = {len(ordered_blocks) + len(local_blocks)} channels)")
 
 if __name__ == "__main__":
     main()
